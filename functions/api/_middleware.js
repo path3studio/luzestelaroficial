@@ -2,9 +2,11 @@
  * API Middleware — JWT Auth + CORS + Origin check
  * Runs before every /api/* route
  *
- * Rate limiting was removed 2026-04-12 to stay under free-tier KV limits.
- * See comment below for details and remaining protections.
+ * Rate limiting: removed 2026-04-12 (free-tier KV limits), restored 2026-12-15 for
+ * the abusable routes only — see functions/_shared/limite.js.
  */
+
+import { limitePorIP } from '../_shared/limite.js';
 
 // Browser origins allowed to call /api/* with credentials.
 // Same-origin calls from luzestelaroficial.com don't really need CORS,
@@ -53,7 +55,8 @@ function isAllowedOrigin(request) {
   return false;
 }
 
-// Rate limiting: REMOVED from KV (2026-04-12).
+// Rate limiting: REMOVED from KV (2026-04-12) — RESTORED 2026-12-15, see below.
+// (History kept for context.)
 //
 // Previous implementation used AUTH_KV.put() on EVERY request to
 // rate-limited endpoints. With ~3,400 API requests/day, this consumed
@@ -72,6 +75,11 @@ function isAllowedOrigin(request) {
 // If granular rate limiting is needed again, use Cloudflare WAF Rate
 // Limiting Rules (1 free rule available) at the edge level, which
 // requires zero KV writes.
+//
+// 2026-12-15: the Cloudflare account moved to Workers Paid (KV: 1M writes/month).
+// Per-IP limits are back, but ONLY on the routes that can be abused (send email,
+// write public rows, proxy Nominatim): see LIMITES_POR_HORA in _shared/limite.js.
+// Fails open if KV errors.
 
 async function verifyJWT(token, secret) {
   try {
@@ -119,6 +127,14 @@ export async function onRequest(context) {
       JSON.stringify({ ok: false, error: 'Forbidden: invalid origin' }),
       { status: 403, headers },
     );
+  }
+
+  // Per-IP limit on the abusable routes (magic link, newsletter, star-map order, geocode).
+  const limitado = await limitePorIP(context, url.pathname);
+  if (limitado) {
+    const headers = new Headers(limitado.headers);
+    Object.entries(corsHeadersFor(context.request)).forEach(([k, v]) => headers.set(k, v));
+    return new Response(limitado.body, { status: 429, headers });
   }
 
   // Extract JWT from cookie or Authorization header
